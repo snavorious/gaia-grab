@@ -641,7 +641,10 @@ pipeline = Pipeline(
             "https://%s/%s" % (TRACKER_HOST, TRACKER_ID),
             downloader=downloader,
             version=VERSION,
-            files=[ItemInterpolation("%(data_dir)s/%(warc_upload_name)s")],
+            files=[
+                ItemInterpolation("%(data_dir)s/%(warc_upload_name)s"),
+                ItemInterpolation("%(data_dir)s/%(warc_file_base)s_data.txt"),
+            ],
             rsync_target_source_path=ItemInterpolation("%(data_dir)s/"),
             rsync_extra_args=[
                 "--recursive",
