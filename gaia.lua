@@ -1,0 +1,462 @@
+local urlparse = require("socket.url")
+local http = require("socket.http")
+local https = require("ssl.https")
+local cjson = require("cjson")
+
+local item_dir = os.getenv("item_dir")
+local warc_file_base = os.getenv("warc_file_base")
+local item_map_raw = os.getenv("item_map") or "{}"
+local ok_map, item_map = pcall(cjson.decode, item_map_raw)
+if not ok_map or type(item_map) ~= "table" then
+  item_map = {}
+end
+
+local item_type = nil
+local item_value = nil
+local item_name = nil
+
+local downloaded = {}
+local addedtolist = {}
+local abortgrab = false
+local killgrab = false
+local bad_items = {}
+local retry_url = false
+
+local last_page_sig = {}
+
+abort_item = function(item)
+  abortgrab = true
+  if not item then
+    item = item_name
+  end
+  if item and not bad_items[item] then
+    io.stdout:write("Aborting item " .. tostring(item) .. ".\n")
+    io.stdout:flush()
+    bad_items[item] = true
+  end
+end
+
+read_file = function(file)
+  if file then
+    local f = io.open(file, "rb")
+    if not f then
+      return nil
+    end
+    local data = f:read("*all")
+    f:close()
+    return data
+  end
+  return nil
+end
+
+processed = function(url)
+  return downloaded[url] or addedtolist[url] or false
+end
+
+local function detect_login_gate(html, url_str, status_code)
+  if status_code == 401 then
+    return true
+  end
+  if url_str and (string.match(string.lower(url_str), "/login[/?]?") or string.match(string.lower(url_str), "/signin[/?]?")) then
+    return true
+  end
+  local low = string.lower(html or "")
+  local patterns = {
+    "you must be logged in to view",
+    "please log in to view",
+    "sign in to view this",
+    "is members only",
+    "is for members only",
+    "you must log in or sign up",
+    "to access this part of the site, you must be a gaia member",
+  }
+  for _, pat in ipairs(patterns) do
+    if string.find(low, pat, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_not_found(html)
+  local low = string.lower(html or "")
+  return string.find(low, "no page here", 1, true) ~= nil
+      or string.find(low, "error 404", 1, true) ~= nil
+      or string.find(low, "page not found", 1, true) ~= nil
+end
+
+find_item = function(url)
+  if item_map[url] then
+    local raw = item_map[url]
+    local itype, val = string.match(raw, "^(thread|forum|profile|aquarium|journal|guild|guild_forum|guild_topic):(.+)$")
+    if itype and val then
+      return {["type"] = itype, ["value"] = val, ["raw"] = raw}
+    end
+  end
+  local tid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-t%.(%d+)")
+  if tid then
+    return {["type"] = "thread", ["value"] = tid, ["raw"] = "thread:" .. tid}
+  end
+  local fid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-f%.(%d+)")
+  if fid then
+    return {["type"] = "forum", ["value"] = fid, ["raw"] = "forum:" .. fid}
+  end
+  local pid = string.match(url, "^https?://www%.gaiaonline%.com/profiles/.-(%d+)/?")
+  if pid then
+    return {["type"] = "profile", ["value"] = pid, ["raw"] = "profile:" .. pid}
+  end
+  local aid = string.match(url, "^https?://www%.gaiaonline%.com/tank/(%d+)/?")
+  if aid then
+    return {["type"] = "aquarium", ["value"] = aid, ["raw"] = "aquarium:" .. aid}
+  end
+  local jid = string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=archive&u=(%d+)")
+  if jid then
+    return {["type"] = "journal", ["value"] = jid, ["raw"] = "journal:" .. jid}
+  end
+  local gid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/id%.(%d+)/?")
+  if gid then
+    return {["type"] = "guild", ["value"] = gid, ["raw"] = "guild:" .. gid}
+  end
+  local gfid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewforum%.php%?f=(%d+)")
+  if gfid then
+    return {["type"] = "guild_forum", ["value"] = gfid, ["raw"] = "guild_forum:" .. gfid}
+  end
+  local gtid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewtopic%.php%?t=(%d+)")
+  if gtid then
+    return {["type"] = "guild_topic", ["value"] = gtid, ["raw"] = "guild_topic:" .. gtid}
+  end
+  return nil
+end
+
+set_item = function(url)
+  local found = find_item(url)
+  if found then
+    item_type = found["type"]
+    item_value = found["value"]
+    if found["raw"] ~= item_name then
+      abortgrab = false
+      retry_url = false
+      item_name = found["raw"]
+      print("Archiving item " .. item_name)
+    end
+  end
+end
+
+allowed = function(url, parenturl)
+  if not url or string.match(url, "^mailto:") or string.match(url, "^javascript:") then
+    return false
+  end
+  local host = string.match(url, "^https?://([^/:]+)")
+  return host ~= nil
+end
+
+wget.callbacks.download_child_p = function(urlpos, parent, depth, start_url_parsed, iri, verdict, reason)
+  return false
+end
+
+local function collect_images(html, queue_url)
+  for img in string.gmatch(html, '<[iI][mM][gG][^>]+[sS][rR][cC]="([^"]+)"') do
+    if string.match(img, "^https?://") then
+      queue_url(img)
+    end
+  end
+  for img in string.gmatch(html, '%[[iI][mM][gG]%]%s*(https?://.-)%s*%[/[iI][mM][gG]%]') do
+    queue_url(img)
+  end
+end
+
+local function make_sig(list)
+  table.sort(list)
+  return table.concat(list, ",")
+end
+
+wget.callbacks.get_urls = function(file, url, is_css, iri)
+  local urls = {}
+  downloaded[url] = true
+  if abortgrab then
+    return urls
+  end
+
+  local html = read_file(file)
+  if not html or #html == 0 then
+    return urls
+  end
+
+  if detect_login_gate(html, url, 200) or is_not_found(html) then
+    return urls
+  end
+
+  local seen = {}
+  local function queue_url(u)
+    if not u or u == "" or seen[u] or processed(u) then
+      return
+    end
+    seen[u] = true
+    addedtolist[u] = true
+    table.insert(urls, {url = u})
+  end
+
+  -- 1. Forum thread (/forum/.../t.<tid> or /forum/t.<tid>_<offset>/)
+  local tid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-t%.(%d+)")
+  if tid then
+    local posts = {}
+    local pseen = {}
+    for pid in string.gmatch(html, "t%." .. tid .. "%?[^\"']*#(%d+)") do
+      if not pseen[pid] then pseen[pid] = true; table.insert(posts, pid) end
+    end
+    for pid in string.gmatch(html, '<a name="(%d+)"></a>') do
+      if not pseen[pid] then pseen[pid] = true; table.insert(posts, pid) end
+    end
+    local sig = make_sig(posts)
+    if #posts > 0 and sig ~= last_page_sig["thread:" .. tid] then
+      last_page_sig["thread:" .. tid] = sig
+      collect_images(html, queue_url)
+      local cur_off = tonumber(string.match(url, "t%.%d+_(%d+)/?$")) or 0
+      local next_off = cur_off + 15
+      if next_off <= 30000 then
+        queue_url(string.format("https://www.gaiaonline.com/forum/t.%s_%d/", tid, next_off))
+      end
+    end
+    return urls
+  end
+
+  -- 2. Forum topic listing (/forum/.../f.<fid>/?sequence=<N>)
+  local fbase, fid, fseq = string.match(url, "^(https?://www%.gaiaonline%.com/forum/.-f%.(%d+)/?)%?sequence=(%d+)")
+  if fbase and fid and fseq then
+    if not string.find(html, "No topics available", 1, true) then
+      local tpaths = {}
+      local tseen = {}
+      for tp in string.gmatch(html, 'href="(/forum/[a-z0-9%-]+/[a-z0-9%-]+/t%.%d+)[^"]*"') do
+        if not tseen[tp] then tseen[tp] = true; table.insert(tpaths, tp) end
+      end
+      local sig = make_sig(tpaths)
+      if #tpaths > 0 and sig ~= last_page_sig["forum:" .. fid] then
+        last_page_sig["forum:" .. fid] = sig
+        local next_off = tonumber(fseq) + 40
+        if next_off <= 80000 then
+          local base_clean = string.gsub(fbase, "/+$", "")
+          queue_url(string.format("%s/?sequence=%d", base_clean, next_off))
+        end
+      end
+    end
+    return urls
+  end
+
+  -- 3. Profile (/profiles/.../<id>/)
+  if string.match(url, "^https?://www%.gaiaonline%.com/profiles/") then
+    local lower = string.lower(html)
+    if not string.match(lower, "<title>%s*general error%s*|") then
+      collect_images(html, queue_url)
+      if not string.match(url, "%?mode=") then
+        local base_p = string.gsub(url, "/+$", "") .. "/"
+        queue_url(base_p .. "?mode=comments")
+        queue_url(base_p .. "?mode=friends")
+      end
+    end
+    return urls
+  end
+
+  -- 4. Aquarium (/tank/<uid>/ or /tank/<uid>/<page>)
+  local aid = string.match(url, "^https?://www%.gaiaonline%.com/tank/(%d+)/?$")
+  local apage = 1
+  if not aid then
+    local aid2, p2 = string.match(url, "^https?://www%.gaiaonline%.com/tank/(%d+)/(%d+)$")
+    if aid2 and p2 then
+      aid = aid2
+      apage = tonumber(p2) or 1
+    end
+  end
+  if aid then
+    if not string.find(html, '<body id="tank">', 1, true) then
+      return urls
+    end
+    if apage == 1 then
+      queue_url("https://graphics.gaiaonline.com/images/Gaia_Flash/aquarium/FishTank.swf")
+    end
+    local comments = {}
+    for c in string.gmatch(html, 'class="tank_comment[^"]*"[^>]*>(.-)</div>') do
+      table.insert(comments, c)
+    end
+    if #comments > 0 then
+      local sig = make_sig(comments)
+      if sig ~= last_page_sig["tank:" .. aid] then
+        last_page_sig["tank:" .. aid] = sig
+        collect_images(html, queue_url)
+        if apage < 2000 then
+          queue_url(string.format("https://www.gaiaonline.com/tank/%s/%d", aid, apage + 1))
+        end
+      end
+    end
+    return urls
+  end
+
+  -- 5. Journal (/journal/?mode=archive&u=<id> -> /journal/?mode=view&post_id=<pid>&u=<id>)
+  local juid = string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=archive&u=(%d+)")
+  if juid then
+    for post_id in string.gmatch(html, "[?&]post_id=(%d+)") do
+      queue_url(string.format("https://www.gaiaonline.com/journal/?mode=view&post_id=%s&u=%s", post_id, juid))
+    end
+    return urls
+  end
+  if string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=view&") then
+    collect_images(html, queue_url)
+    return urls
+  end
+
+  -- 6. Guild (/guilds/id.<gid>/ and /guilds/memberlist/<page>/id.<gid>)
+  local mpage, mgid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/memberlist/(%d+)/id%.(%d+)")
+  if mpage and mgid then
+    local members = {}
+    local mseen = {}
+    for mid in string.gmatch(html, '<tr class="membership_row.-profiles/[^/"]+/(%d+)/') do
+      if not mseen[mid] then mseen[mid] = true; table.insert(members, mid) end
+    end
+    local sig = make_sig(members)
+    local pg = tonumber(mpage) or 1
+    if #members > 0 and sig ~= last_page_sig["gmembers:" .. mgid] then
+      last_page_sig["gmembers:" .. mgid] = sig
+      if pg < 2000 then
+        queue_url(string.format("https://www.gaiaonline.com/guilds/memberlist/%d/id.%s", pg + 1, mgid))
+      end
+    end
+    return urls
+  end
+  local gid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/id%.(%d+)/?")
+  if gid then
+    local root_fid = string.match(html, 'id="guilds_forum"[^>]*><a href="/guilds/viewforum%.php%?f=(%d+)"')
+    if root_fid then
+      queue_url("https://www.gaiaonline.com/guilds/viewforum.php?f=" .. root_fid .. "&start=0")
+    end
+    queue_url("https://www.gaiaonline.com/guilds/memberlist/1/id." .. gid)
+    collect_images(html, queue_url)
+    return urls
+  end
+
+  -- 7. Guild forum (/guilds/viewforum.php?f=<fid>&start=<N>)
+  local gfid, gstart = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewforum%.php%?f=(%d+)&start=(%d+)")
+  if gfid and gstart then
+    local topics = {}
+    local tseen = {}
+    for t in string.gmatch(html, "viewtopic%.php%?t=(%d+)") do
+      if not tseen[t] then tseen[t] = true; table.insert(topics, t) end
+    end
+    local sig = make_sig(topics)
+    if #topics > 0 and sig ~= last_page_sig["gforum:" .. gfid] then
+      last_page_sig["gforum:" .. gfid] = sig
+      local next_s = tonumber(gstart) + 40
+      if next_s <= 80000 then
+        queue_url(string.format("https://www.gaiaonline.com/guilds/viewforum.php?f=%s&start=%d", gfid, next_s))
+      end
+    end
+    return urls
+  end
+
+  -- 8. Guild topic (/guilds/viewtopic.php?t=<tid>&page=<N>)
+  local gtid, gtpage = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewtopic%.php%?t=(%d+)&page=(%d+)")
+  if gtid and gtpage then
+    local posts = {}
+    local pseen = {}
+    for p in string.gmatch(html, '<a name="(%d+)"></a>') do
+      if not pseen[p] then pseen[p] = true; table.insert(posts, p) end
+    end
+    local sig = make_sig(posts)
+    if #posts > 0 and sig ~= last_page_sig["gtopic:" .. gtid] then
+      last_page_sig["gtopic:" .. gtid] = sig
+      collect_images(html, queue_url)
+      local next_p = (tonumber(gtpage) or 1) + 1
+      if next_p <= 2000 then
+        queue_url(string.format("https://www.gaiaonline.com/guilds/viewtopic.php?t=%s&page=%d", gtid, next_p))
+      end
+    end
+    return urls
+  end
+
+  return urls
+end
+
+wget.callbacks.write_to_warc = function(url, http_stat)
+  local status_code = http_stat["statcode"]
+  local url_str = url["url"]
+  set_item(url_str)
+  if not item_name then
+    abort_item()
+    return false
+  end
+
+  if status_code == 429 or status_code >= 500 or status_code == 0 then
+    retry_url = true
+    return false
+  end
+  if status_code == 401 then
+    retry_url = false
+    return true
+  end
+  if status_code == 404 or status_code == 410 then
+    retry_url = false
+    return false
+  end
+  if status_code ~= 200 then
+    return false
+  end
+
+  if string.match(url_str, "^https?://www%.gaiaonline%.com/") then
+    local html = read_file(http_stat["local_file"]) or ""
+    if detect_login_gate(html, url_str, status_code) then
+      retry_url = false
+      return true
+    end
+    if is_not_found(html) then
+      retry_url = false
+      return false
+    end
+    if string.match(url_str, "/profiles/") and string.match(string.lower(html), "<title>%s*general error%s*|") then
+      retry_url = false
+      return false
+    end
+    if string.match(url_str, "^https?://www%.gaiaonline%.com/tank/") and not string.find(html, '<body id="tank">', 1, true) then
+      retry_url = false
+      return false
+    end
+  end
+
+  retry_url = false
+  return true
+end
+
+wget.callbacks.httploop_result = function(url, err, http_stat)
+  local status_code = http_stat["statcode"]
+  local url_str = url["url"]
+  if killgrab then
+    return wget.actions.ABORT
+  end
+  set_item(url_str)
+  if abortgrab then
+    return wget.actions.ABORT
+  end
+  if retry_url or status_code == 0 or status_code == 429 or status_code >= 500 then
+    retry_url = false
+    os.execute("sleep 3")
+    abort_item()
+    return wget.actions.ABORT
+  end
+  downloaded[url_str] = true
+  return wget.actions.NOTHING
+end
+
+wget.callbacks.finish = function(start_time, end_time, wall_time, numurls, total_downloaded_bytes, total_multi_items)
+  local bad_items_file = item_dir .. "/" .. warc_file_base .. "_bad-items.txt"
+  local f = io.open(bad_items_file, "w")
+  if f then
+    for k, _ in pairs(bad_items) do
+      f:write(k .. "\n")
+    end
+    f:close()
+  end
+end
+
+wget.callbacks.before_exit = function(exit_status, exit_status_string)
+  if killgrab then
+    return wget.exits.IO_FAIL
+  end
+  return exit_status
+end

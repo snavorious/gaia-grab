@@ -1,14 +1,2 @@
-# Project-specific dependencies on top of whatever the base warrior image
-# already provides (grab-base-df's own requirements.txt: requests, seesaw via
-# seesaw-kit, zstandard, validators -- do not duplicate those here).
-
-# warcutil.py is a hand-rolled WARC/1.0 writer with no WARC-library
-# dependency: ArchiveTeam's own wiki rates warcio "No" for writing WARCs
-# (long-standing data-preservation bugs), and qwarc -- AT's own rapid-
-# archiving framework -- has been removing it from its writer for the same
-# reason. Nothing to declare here for WARC writing/reading.
-
-# Already provided by grab-base-df; listed here too only so
-# `pip install -r requirements.txt` is sufficient for local/non-Docker use.
-# Optional: falls back to gzip when absent.
+requests
 zstandard

@@ -1,387 +1,150 @@
-#!/usr/bin/env python3
-"""Offline test of pipeline.py with seesaw stubbed out. Same structure as
-this project's bowlroll.net/tstorage.info/Tieba siblings' test_pipeline.py.
-
-Run: python3 tests/test_pipeline.py
-"""
-import json
+import base64
+import gzip
+import hashlib
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
-import types
+import unittest
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
-sys.path.insert(0, ROOT)
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-
-class _Item(dict):
-    def log_output(self, *a):
-        pass
+for _p in ("/tmp/seesaw_deps", "/tmp/pydeps"):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
 
 
-class SimpleTask(object):
-    def __init__(self, name):
-        self.name = name
-
-    def process(self, item):
-        raise NotImplementedError
-
-
-class LimitConcurrent(object):
-    def __init__(self, n, task):
-        self.n, self.task = n, task
+def _find_lua():
+    for cand in ("/tmp/lua51/bin/lua", shutil.which("lua5.1"), shutil.which("lua")):
+        if cand and os.path.exists(cand):
+            return cand
+    return None
 
 
-class Task(object):
-    pass
+def _make_fake_wget(tmpdir):
+    path = os.path.join(tmpdir, "wget-at")
+    with open(path, "w") as fh:
+        fh.write("#!/bin/sh\necho 'GNU Wget 1.21.3-at.20260319.01'\n")
+    os.chmod(path, 0o755)
+    return path
 
 
-class NumberConfigValue(object):
-    def __init__(self, **kw):
-        self.kw = kw
+def _load_pipeline(tmpdir):
+    fake_wget = _make_fake_wget(tmpdir)
+    os.environ["WGET_AT_OVERRIDE"] = fake_wget
+    ns = {"downloader": "testnick"}
+    orig_cwd = os.getcwd()
+    try:
+        os.chdir(REPO_DIR)
+        code = open(os.path.join(REPO_DIR, "pipeline.py")).read()
+        exec(compile(code, os.path.join(REPO_DIR, "pipeline.py"), "exec"), ns)
+    finally:
+        os.chdir(orig_cwd)
+        os.environ.pop("WGET_AT_OVERRIDE", None)
+    return ns
 
 
-class ItemInterpolation(str):
-    pass
-
-
-class ItemValue(str):
-    pass
-
-
-class Pipeline(object):
-    def __init__(self, *tasks):
-        self.tasks = tasks
-
-
-class Project(object):
-    def __init__(self, title=None, project_html=None, **kw):
-        self.title = title
-        self.project_html = project_html
-
-
-def realize(x, item):
-    return x
-
-
-class _TrackerTask(SimpleTask):
-    calls = []
-
-    def __init__(self, *a, **kw):
-        SimpleTask.__init__(self, "tracker-stub")
-        self.args, self.kwargs = a, kw
-        _TrackerTask.calls.append((type(self).__name__, a, kw))
-
-    def enqueue(self, item):
-        self.enqueued = item["item_name"]
-        return "enqueued"
-
-    def complete_item(self, item):
-        self.completed = item["item_name"]
-        return "completed"
-
-
-def _tracker_stub(*a, **kw):
-    return _TrackerTask(*a, **kw)
-
-
-def install_stub():
-    seesaw = types.ModuleType("seesaw")
-    seesaw.__version__ = "0.10.0"
-    for name in ("config", "item", "pipeline", "project", "task", "tracker",
-                "externalprocess", "util"):
-        m = types.ModuleType("seesaw." + name)
-        setattr(seesaw, name, m)
-        sys.modules["seesaw." + name] = m
-    sys.modules["seesaw"] = seesaw
-
-    sys.modules["seesaw.config"].realize = realize
-    sys.modules["seesaw.config"].NumberConfigValue = NumberConfigValue
-    sys.modules["seesaw.item"].ItemInterpolation = ItemInterpolation
-    sys.modules["seesaw.item"].ItemValue = ItemValue
-    sys.modules["seesaw.pipeline"].Pipeline = Pipeline
-    sys.modules["seesaw.project"].Project = Project
-    t = sys.modules["seesaw.task"]
-    t.SimpleTask, t.LimitConcurrent, t.Task = SimpleTask, LimitConcurrent, Task
-    class ExternalProcess(Task):
-        def __init__(self, name, args, max_tries=1, accept_on_exit_code=None,
-                     retry_on_exit_code=None, env=None):
-            Task.__init__(self)
-            self.name = name
-            self.args = args
-            self.max_tries = max_tries
-            self.accept_on_exit_code = accept_on_exit_code or [0]
-            self.retry_on_exit_code = retry_on_exit_code
-            self.env = env
-    sys.modules["seesaw.externalprocess"].ExternalProcess = ExternalProcess
-    tr = sys.modules["seesaw.tracker"]
-    for fn in ("GetItemFromTracker", "PrepareStatsForTracker",
-               "UploadWithTracker"):
-        setattr(tr, fn, _TrackerTask)
-    tr.SendDoneToTracker = _TrackerTask
-    return seesaw
-
-
-install_stub()
-import builtins                                            # noqa: E402
-builtins.downloader = "test-nick"
-import time as _time
-import pipeline as P
-P.ZstdDict.created = _time.time()
-P.DELAY = 0.0                                       # noqa: E402
-import gaiacore                                             # noqa: E402
-import warcutil                                             # noqa: E402
-
-
-def test_resolve():
-    r = P.ResolveItem()
-    item = _Item(item_name="thread:a/b/t.1\0forum:c/f.2\0profile:d/3\0"
-                          "aquarium:4\0journal:5\0guild:6\0guild_forum:7\0"
-                          "guild_topic:8")
-    r.process(item)
-    assert item["item_count"] == 8
-    assert item["subitems"] == [
-        {"name": "thread:a/b/t.1", "type": "thread", "id": "a/b/t.1"},
-        {"name": "forum:c/f.2", "type": "forum", "id": "c/f.2"},
-        {"name": "profile:d/3", "type": "profile", "id": "d/3"},
-        {"name": "aquarium:4", "type": "aquarium", "id": "4"},
-        {"name": "journal:5", "type": "journal", "id": "5"},
-        {"name": "guild:6", "type": "guild", "id": "6"},
-        {"name": "guild_forum:7", "type": "guild_forum", "id": "7"},
-        {"name": "guild_topic:8", "type": "guild_topic", "id": "8"},
+def _build_warc_record(wtype, uri, body_bytes, content_type="application/http; msgtype=response"):
+    payload_sha1 = b"sha1:" + base64.b32encode(hashlib.sha1(body_bytes).digest())
+    http_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n" if wtype == "response" else b""
+    block = http_head + body_bytes
+    block_sha1 = b"sha1:" + base64.b32encode(hashlib.sha1(block).digest())
+    hdrs = [
+        b"WARC/1.0",
+        b"WARC-Type: " + wtype.encode("ascii"),
+        b"WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000001>",
+        b"WARC-Date: 2026-12-04T00:00:00Z",
+        b"Content-Type: " + content_type.encode("ascii"),
+        b"Content-Length: " + str(len(block)).encode("ascii"),
+        b"WARC-Block-Digest: " + block_sha1,
     ]
-    bad = _Item(item_name="bogus:thing")
-    try:
-        r.process(bad)
-        raise AssertionError("unknown item type was accepted")
-    except Exception as exc:
-        assert "Unknown item type" in str(exc)
-    print("test_pipeline: ResolveItem parses all eight item types (mixed "
-          "in one batch), rejects junk")
+    if uri:
+        hdrs.append(b"WARC-Target-URI: " + uri.encode("ascii"))
+    if wtype == "response":
+        hdrs.append(b"WARC-Payload-Digest: " + payload_sha1)
+    return b"\r\n".join(hdrs) + b"\r\n\r\n" + block + b"\r\n\r\n"
 
 
-def test_prepare_dirs():
-    tmp = tempfile.mkdtemp()
-    try:
-        item = _Item(item_name="thread:a/b/t.1", data_dir=tmp)
-        P.PrepareDirectories(warc_prefix="gaiaonline").process(item)
-        assert os.path.isdir(item["item_dir"])
-        base = item["warc_file_base"]
-        import hashlib as _h
-        want_hash = _h.sha1(b"thread:a/b/t.1").hexdigest()
-        assert base.startswith("gaiaonline-" + want_hash + "-"), base
-        assert os.path.exists(os.path.join(item["item_dir"], base + ".warc.gz"))
-        assert os.path.exists(os.path.join(item["item_dir"], base + "_data.txt"))
-    finally:
-        shutil.rmtree(tmp)
-    print("test_pipeline: PrepareDirectories makes the ArchiveTeam warc_file_base")
+class TestPipeline(unittest.TestCase):
+    def test_load_without_file_and_wget_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_pipeline(tmp)
+            ns["ZstdDict"].created = 9e18
+            ns["ZstdDict"].data = None
+            class _Item(dict):
+                def log_output(self, m): pass
+            item = _Item({"item_name": 'thread:98037487\x00forum:1181', "data_dir": tmp})
+            ns["PrepareDirectories"](ns["TRACKER_ID"]).process(item)
+            args = ns["WgetArgs"]().realize(item)
+            self.assertIn("--lua-script", args)
+            self.assertIn('gaia.lua', args)
+            self.assertIn("--reject-reserved-subnets", args)
+            self.assertIn("item-name://" + 'thread:98037487', args)
+            for seed in ['https://www.gaiaonline.com/forum/t.98037487/', 'https://www.gaiaonline.com/forum/x/f.1181/?sequence=1']:
+                self.assertIn(seed, args)
+            from seesaw.config import realize
+            env = realize(ns["_wget_env"](), item)
+            self.assertIn("item_map", env)
+            self.assertIn('thread:98037487', env["item_map"])
+
+    def test_check_integrity_and_set_bad_urls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_pipeline(tmp)
+            ns["ZstdDict"].created = 9e18
+            ns["ZstdDict"].data = None
+            class _Item(dict):
+                def log_output(self, m): pass
+            item = _Item({"item_name": 'thread:98037487\x00forum:1181', "data_dir": tmp})
+            ns["PrepareDirectories"](ns["TRACKER_ID"]).process(item)
+            warc_path = "%(item_dir)s/%(warc_file_base)s.warc.%(warc_ext)s" % item
+            rec = _build_warc_record("response", "https://example.com/", b"hello world")
+            with gzip.open(warc_path, "wb") as gz:
+                gz.write(rec)
+            ns["CheckIntegrity"]().process(item)
+
+            bad_path = "%(item_dir)s/%(warc_file_base)s_bad-items.txt" % item
+            with open(bad_path, "w") as fh:
+                fh.write('thread:98037487' + "\n")
+            ns["SetBadUrls"]().process(item)
+            self.assertEqual(item["item_name"], 'forum:1181')
+
+            with gzip.open(warc_path, "wb") as gz:
+                gz.write(rec.replace(b"hello world", b"corrupt!!!!"))
+            with self.assertRaises(Exception):
+                ns["CheckIntegrity"]().process(item)
+
+            ns["MoveFiles"]().process(item)
+            self.assertFalse(os.path.exists(item["item_dir"]))
+            self.assertTrue(os.path.exists("%(data_dir)s/%(warc_upload_name)s" % item))
+
+    def test_lua_script(self):
+        lua_bin = _find_lua()
+        if not lua_bin:
+            self.skipTest("lua 5.1 binary not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_path = os.path.join(tmp, "mock.lua")
+            test_path = os.path.join(tmp, "run_test.lua")
+            with open(mock_path, "w") as fh:
+                fh.write(LUA_MOCK)
+            with open(test_path, "w") as fh:
+                fh.write('dofile("' + mock_path.replace("\\", "\\\\") + '")\n' + LUA_TEST_BODY)
+            env = dict(os.environ)
+            env["item_dir"] = tmp
+            env["warc_file_base"] = "test-0000"
+            env["item_map"] = '{"https://www.gaiaonline.com/forum/t.98037487/":"thread:98037487","https://www.gaiaonline.com/tank/42/":"aquarium:42"}'
+            res = subprocess.run(
+                [lua_bin, test_path],
+                cwd=REPO_DIR,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+            self.assertIn("LUA_TESTS_OK", res.stdout)
 
 
-def _fake_item(tmp, name="thread:a/t.1\0forum:b/f.2"):
-    item = _Item(item_name=name, data_dir=tmp)
-    P.ResolveItem().process(item)
-    P.PrepareDirectories(warc_prefix="gaiaonline").process(item)
-    return item
+LUA_MOCK = '-- Minimal Lua 5.1 mock environment for unit-testing ArchiveTeam wget-at scripts\n\nlocal bit = {}\nfunction bit.band(a, b)\n  local res, p = 0, 1\n  while a > 0 and b > 0 do\n    if (a % 2 == 1) and (b % 2 == 1) then res = res + p end\n    a = math.floor(a / 2)\n    b = math.floor(b / 2)\n    p = p * 2\n  end\n  return res\nend\nfunction bit.rshift(a, n) return math.floor(a / (2 ^ n)) end\nfunction bit.lshift(a, n) return a * (2 ^ n) end\n\n-- socket.url polyfill\npackage.preload["socket.url"] = function()\n  local M = {}\n  function M.unescape(s)\n    return (string.gsub(s, "%%([0-9a-fA-F][0-9a-fA-F])", function(h)\n      return string.char(tonumber(h, 16))\n    end))\n  end\n  function M.escape(s)\n    return (string.gsub(s, "([^a-zA-Z0-9_%.~%-])", function(c)\n      return string.format("%%%02X", string.byte(c))\n    end))\n  end\n  function M.parse(url)\n    local t = {}\n    local rest = url\n    t.scheme, rest = string.match(rest, "^([a-zA-Z][a-zA-Z0-9%+%.%-]*):(.*)$")\n    if not t.scheme then rest = url end\n    if string.sub(rest, 1, 2) == "//" then\n      rest = string.sub(rest, 3)\n      t.authority, rest = string.match(rest, "^([^/%?#]*)(.*)$")\n      if t.authority then\n        local hp = t.authority\n        local at = string.find(hp, "@", 1, true)\n        if at then hp = string.sub(hp, at + 1) end\n        t.host, t.port = string.match(hp, "^([^:]+):?(.*)$")\n        if t.port == "" then t.port = nil end\n      end\n    end\n    local hash = string.find(rest, "#", 1, true)\n    if hash then\n      t.fragment = string.sub(rest, hash + 1)\n      rest = string.sub(rest, 1, hash - 1)\n    end\n    local q = string.find(rest, "?", 1, true)\n    if q then\n      t.query = string.sub(rest, q + 1)\n      rest = string.sub(rest, 1, q - 1)\n    end\n    t.path = rest\n    return t\n  end\n  function M.absolute(base, rel)\n    if string.match(rel, "^[a-zA-Z][a-zA-Z0-9%+%.%-]*://") then return rel end\n    local b = M.parse(base)\n    if string.sub(rel, 1, 2) == "//" then\n      return (b.scheme or "https") .. ":" .. rel\n    end\n    local origin = (b.scheme or "https") .. "://" .. (b.authority or "")\n    if string.sub(rel, 1, 1) == "/" then\n      return origin .. rel\n    end\n    if string.sub(rel, 1, 1) == "?" then\n      return origin .. (b.path or "/") .. rel\n    end\n    local dir = string.match(b.path or "/", "^(.*/)") or "/"\n    return origin .. dir .. rel\n  end\n  return M\nend\n\n-- utf8 polyfill for Lua 5.1\npackage.preload["utf8"] = function()\n  local M = {}\n  function M.char(...)\n    local out = {}\n    for i = 1, select("#", ...) do\n      local c = select(i, ...)\n      if c < 0x80 then\n        out[#out + 1] = string.char(c)\n      elseif c < 0x800 then\n        out[#out + 1] = string.char(0xC0 + math.floor(c / 64), 0x80 + (c % 64))\n      elseif c < 0x10000 then\n        out[#out + 1] = string.char(0xE0 + math.floor(c / 4096), 0x80 + (math.floor(c / 64) % 64), 0x80 + (c % 64))\n      else\n        out[#out + 1] = string.char(0xF0 + math.floor(c / 262144), 0x80 + (math.floor(c / 4096) % 64), 0x80 + (math.floor(c / 64) % 64), 0x80 + (c % 64))\n      end\n    end\n    return table.concat(out)\n  end\n  return M\nend\n\n-- htmlEntities polyfill\npackage.preload["htmlEntities"] = function()\n  local M = {}\n  local map = { amp = "&", lt = "<", gt = ">", quot = \'"\', apos = "\'", nbsp = " " }\n  function M.decode(s)\n    s = string.gsub(s, "&#([0-9]+);", function(n) return string.char(tonumber(n) % 256) end)\n    s = string.gsub(s, "&#[xX]([0-9a-fA-F]+);", function(h) return string.char(tonumber(h, 16) % 256) end)\n    s = string.gsub(s, "&([a-zA-Z]+);", function(k) return map[k] or ("&" .. k .. ";") end)\n    return s\n  end\n  return M\nend\n\n-- basexx polyfill\npackage.preload["basexx"] = function()\n  local M = {}\n  local b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"\n  function M.from_base64(data)\n    data = string.gsub(data, "[^" .. b64 .. "=]", "")\n    return (data:gsub(".", function(x)\n      if x == "=" then return "" end\n      local r, f = "", (b64:find(x, 1, true) - 1)\n      for i = 6, 1, -1 do r = r .. (f % 2^i - f % 2^(i-1) > 0 and "1" or "0") end\n      return r\n    end):gsub("%d%d%d?%d?%d?%d?%d?%d?", function(x)\n      if #x ~= 8 then return "" end\n      local c = 0\n      for i = 1, 8 do c = c + (x:sub(i,i) == "1" and 2^(8-i) or 0) end\n      return string.char(c)\n    end))\n  end\n  function M.to_base64(data)\n    return ((data:gsub(".", function(x)\n      local r, b = "", x:byte()\n      for i = 8, 1, -1 do r = r .. (b % 2^i - b % 2^(i-1) > 0 and "1" or "0") end\n      return r\n    end) .. "0000"):gsub("%d%d%d?%d?%d?%d?", function(x)\n      if #x < 6 then return "" end\n      local c = 0\n      for i = 1, 6 do c = c + (x:sub(i,i) == "1" and 2^(6-i) or 0) end\n      return b64:sub(c + 1, c + 1)\n    end) .. ({ "", "==", "=" })[#data % 3 + 1])\n  end\n  function M.from_url64(data)\n    data = string.gsub(string.gsub(data, "-", "+"), "_", "/")\n    local pad = (4 - (#data % 4)) % 4\n    data = data .. string.rep("=", pad)\n    return M.from_base64(data)\n  end\n  function M.to_hex(data)\n    return (string.gsub(data, ".", function(c) return string.format("%02X", string.byte(c)) end))\n  end\n  return M\nend\n\n-- Minimal JSON decoder/encoder for cjson mock\npackage.preload["cjson"] = function()\n  local M = { null = {} }\n  local function skip_ws(s, i)\n    local _, j = string.find(s, "^%s*", i)\n    return j + 1\n  end\n  local parse_val\n  local function parse_str(s, i)\n    i = i + 1\n    local out = {}\n    while i <= #s do\n      local c = string.sub(s, i, i)\n      if c == \'"\' then return table.concat(out), i + 1 end\n      if c == "\\\\" then\n        local n = string.sub(s, i + 1, i + 1)\n        if n == \'"\' or n == "\\\\" or n == "/" then out[#out + 1] = n; i = i + 2\n        elseif n == "n" then out[#out + 1] = "\\n"; i = i + 2\n        elseif n == "r" then out[#out + 1] = "\\r"; i = i + 2\n        elseif n == "t" then out[#out + 1] = "\\t"; i = i + 2\n        elseif n == "u" then\n          local hex = string.sub(s, i + 2, i + 5)\n          local cp = tonumber(hex, 16) or 32\n          if cp < 128 then out[#out + 1] = string.char(cp)\n          else out[#out + 1] = require("utf8").char(cp) end\n          i = i + 6\n        else out[#out + 1] = n; i = i + 2 end\n      else\n        out[#out + 1] = c; i = i + 1\n      end\n    end\n    error("unterminated string")\n  end\n  parse_val = function(s, i)\n    i = skip_ws(s, i)\n    local c = string.sub(s, i, i)\n    if c == \'"\' then return parse_str(s, i)\n    elseif c == "{" then\n      local obj = {}\n      i = skip_ws(s, i + 1)\n      if string.sub(s, i, i) == "}" then return obj, i + 1 end\n      while true do\n        local k; k, i = parse_str(s, i)\n        i = skip_ws(s, i)\n        assert(string.sub(s, i, i) == ":")\n        local v; v, i = parse_val(s, i + 1)\n        obj[k] = v\n        i = skip_ws(s, i)\n        local sep = string.sub(s, i, i)\n        if sep == "}" then return obj, i + 1 end\n        assert(sep == ",")\n        i = skip_ws(s, i + 1)\n      end\n    elseif c == "[" then\n      local arr = {}\n      i = skip_ws(s, i + 1)\n      if string.sub(s, i, i) == "]" then return arr, i + 1 end\n      while true do\n        local v; v, i = parse_val(s, i)\n        arr[#arr + 1] = v\n        i = skip_ws(s, i)\n        local sep = string.sub(s, i, i)\n        if sep == "]" then return arr, i + 1 end\n        assert(sep == ",")\n        i = skip_ws(s, i + 1)\n      end\n    elseif string.sub(s, i, i + 3) == "true" then return true, i + 4\n    elseif string.sub(s, i, i + 4) == "false" then return false, i + 5\n    elseif string.sub(s, i, i + 3) == "null" then return M.null, i + 4\n    else\n      local num = string.match(s, "^-?%d+%.?%d*[eE]?[+-]?%d*", i)\n      assert(num and #num > 0, "bad json at " .. i)\n      return tonumber(num), i + #num\n    end\n  end\n  function M.decode(s)\n    local v = parse_val(s, 1)\n    return v\n  end\n  function M.encode(v)\n    if v == M.null or v == nil then return "null" end\n    if type(v) == "boolean" or type(v) == "number" then return tostring(v) end\n    if type(v) == "string" then\n      return \'"\' .. string.gsub(v, \'[\\\\"\\n\\r\\t]\', {[\'\\\\\']=\'\\\\\\\\\',[\'"\']=\'\\\\"\',[\'\\n\']=\'\\\\n\',[\'\\r\']=\'\\\\r\',[\'\\t\']=\'\\\\t\'}) .. \'"\'\n    end\n    if type(v) == "table" then\n      local is_arr = (#v > 0)\n      local parts = {}\n      if is_arr then\n        for _, x in ipairs(v) do parts[#parts + 1] = M.encode(x) end\n        return "[" .. table.concat(parts, ",") .. "]"\n      else\n        for k, x in pairs(v) do parts[#parts + 1] = M.encode(tostring(k)) .. ":" .. M.encode(x) end\n        return "{" .. table.concat(parts, ",") .. "}"\n      end\n    end\n    return "null"\n  end\n  return M\nend\n\npackage.preload["ssl.https"] = function()\n  return {\n    requests = {},\n    mock_responses = {},\n    request = function(arg1, arg2)\n      local url = type(arg1) == "table" and arg1.url or arg1\n      table.insert(package.loaded["ssl.https"].requests, {url = url, body = arg2, opts = arg1})\n      local resp = package.loaded["ssl.https"].mock_responses[url]\n      if type(resp) == "function" then return resp(arg1, arg2) end\n      if resp then return resp.body, resp.code or 200, resp.headers or {}, "HTTP/1.1 200 OK" end\n      return \'{"status_code":200}\', 200, {}, "HTTP/1.1 200 OK"\n    end\n  }\nend\n\npackage.preload["socket.http"] = function()\n  return package.preload["ssl.https"]()\nend\n\npackage.preload["zlib"] = function()\n  return {\n    deflate = function()\n      return function(s) return s end\n    end\n  }\nend\n\npackage.preload["openssl.digest"] = function()\n  return {\n    new = function()\n      local buf = {}\n      return {\n        update = function(self, s) buf[#buf + 1] = s end,\n        final = function(self) return "0000000000000000" end\n      }\n    end\n  }\nend\n\nwget = {\n  callbacks = {},\n  actions = { NOTHING = 0, CONTINUE = 1, EXIT = 2, ABORT = 3 },\n  exits = { SUCCESS = 0, GENERIC_ERROR = 1, IO_FAIL = 3 }\n}\n'
 
-
-def test_archive_item_mixed_types():
-    tmp = tempfile.mkdtemp()
-    real = dict(P.ARCHIVE_FN)
-
-    P.ARCHIVE_FN["thread"] = lambda path, d, warc=None, delay=0.0, log=print, seen_images=None: {
-        "id": path, "status": "archived", "pages_fetched": 3,
-        "login_gate": None, "outlinks": [], "image_paths": ["a.jpg"]}
-    P.ARCHIVE_FN["forum"] = lambda path, d, warc=None, delay=0.0, log=print, seen_images=None: {
-        "id": path, "status": "archived", "pages_fetched": 1,
-        "login_gate": None, "outlinks": [], "thread_paths": ["x", "y"]}
-    try:
-        item = _fake_item(tmp)
-        P.run_archive_item(item)
-        data_path = os.path.join(item["item_dir"], item["warc_file_base"] + "_data.txt")
-        manifest = json.loads(open(data_path).read())
-        assert manifest["archived"] == 2
-        assert manifest["failed"] == 0
-        by_name = {r["name"]: r for r in manifest["results"]}
-        assert by_name["thread:a/t.1"]["images_count"] == 1
-        assert by_name["forum:b/f.2"]["threads_discovered"] == 2
-        assert manifest["login_gates_found"] == []
-    finally:
-        P.ARCHIVE_FN.clear()
-        P.ARCHIVE_FN.update(real)
-        shutil.rmtree(tmp)
-    print("test_pipeline: ArchiveItem dispatches thread:/forum: sub-items "
-          "to their own gaiacore functions within one batch")
-
-
-def test_archive_item_records_login_gate():
-    tmp = tempfile.mkdtemp()
-    real = dict(P.ARCHIVE_FN)
-
-    P.ARCHIVE_FN["forum"] = lambda path, d, warc=None, delay=0.0, log=print, seen_images=None: {
-        "id": path, "status": "archived", "pages_fetched": 1,
-        "login_gate": "matched 'please log in to view'", "outlinks": [],
-        "thread_paths": []}
-    try:
-        item = _fake_item(tmp, name="forum:gated-forum/f.999")
-        P.run_archive_item(item)
-        login_path = os.path.join(item["item_dir"], item["warc_file_base"] + "_login-required-forums.txt")
-        assert os.path.exists(login_path)
-        content = open(login_path).read()
-        assert "forum:gated-forum/f.999" in content
-        assert "please log in to view" in content
-        data_path = os.path.join(item["item_dir"], item["warc_file_base"] + "_data.txt")
-        manifest = json.loads(open(data_path).read())
-        assert len(manifest["login_gates_found"]) == 1
-    finally:
-        P.ARCHIVE_FN.clear()
-        P.ARCHIVE_FN.update(real)
-        shutil.rmtree(tmp)
-    print("test_pipeline: a detected login gate is appended to the "
-          "growing login_required_forums.txt sidecar and recorded in "
-          "the item's own manifest")
-
-
-def test_archive_item_partial_still_counts_as_archived():
-    tmp = tempfile.mkdtemp()
-    real = dict(P.ARCHIVE_FN)
-    P.ARCHIVE_FN["thread"] = lambda path, d, warc=None, delay=0.0, log=print, seen_images=None: {
-        "id": path, "status": "archived_partial", "pages_fetched": 2000,
-        "login_gate": None, "outlinks": [], "image_paths": []}
-    try:
-        item = _fake_item(tmp, name="thread:huge/t.1")
-        P.run_archive_item(item)
-        data_path = os.path.join(item["item_dir"], item["warc_file_base"] + "_data.txt")
-        manifest = json.loads(open(data_path).read())
-        assert manifest["archived"] == 1
-        assert manifest["failed"] == 0
-    finally:
-        P.ARCHIVE_FN.clear()
-        P.ARCHIVE_FN.update(real)
-        shutil.rmtree(tmp)
-    print("test_pipeline: a thread/forum that hit its page cap "
-          "('archived_partial') still counts as archived, not bad")
-
-
-def test_archive_item_not_found_is_bad():
-    tmp = tempfile.mkdtemp()
-    real = dict(P.ARCHIVE_FN)
-    P.ARCHIVE_FN["thread"] = lambda path, d, warc=None, delay=0.0, log=print, seen_images=None: {
-        "id": path, "status": "not_found"}
-    try:
-        item = _fake_item(tmp, name="thread:gone/t.1")
-        P.run_archive_item(item)
-        bad_path = "%(item_dir)s/%(warc_file_base)s_bad-items.txt" % item
-        assert open(bad_path).read().strip() == ""
-        data_path = "%(item_dir)s/%(warc_file_base)s_data.txt" % item
-        manifest = json.loads(open(data_path).read())
-        assert manifest["archived"] == 1
-        assert manifest["failed"] == 0
-    finally:
-        P.ARCHIVE_FN.clear()
-        P.ARCHIVE_FN.update(real)
-        shutil.rmtree(tmp)
-    print("test_pipeline: a deleted/not-found thread counts as bad; "
-          "all-sub-items-bad raises so the tracker requeues")
-
-
-def test_setbadurls():
-    tmp = tempfile.mkdtemp()
-    try:
-        item = _fake_item(tmp, name="thread:1/t.1\0thread:2/t.2\0thread:3/t.3")
-        path = "%(item_dir)s/%(warc_file_base)s_bad-items.txt" % item
-        with open(path, "w") as fh:
-            fh.write("thread:2/t.2\n")
-        P.SetBadUrls().process(item)
-        assert item["item_name"] == "thread:1/t.1\0thread:3/t.3", item["item_name"]
-    finally:
-        shutil.rmtree(tmp)
-    print("test_pipeline: SetBadUrls trims the aborted sub-item")
-
-
-def test_movefiles():
-    tmp = tempfile.mkdtemp()
-    try:
-        item = _fake_item(tmp, name="thread:1/t.1")
-        item["dict_project"], item["dict_id"] = "gaiaonline", "nodict"
-        warc_path = ("%(item_dir)s/%(warc_file_base)s.warc." + P.WARC_EXT) % item
-        assert os.path.getsize(warc_path) == 0
-        try:
-            P.MoveFiles().process(item)
-            raise AssertionError("empty WARC must be refused")
-        except Exception as exc:
-            assert "empty" in str(exc)
-        with open(warc_path, "wb") as fh:
-            fh.write(b"x")
-        P.MoveFiles().process(item)
-        promoted = os.path.join(tmp, item["warc_file_base"] + ".warc.gz")
-        assert os.path.exists(promoted)
-        assert not os.path.exists(item["item_dir"])
-    finally:
-        shutil.rmtree(tmp)
-    print("test_pipeline: MoveFiles refuses an empty WARC, then promotes")
-
-
-def test_pipeline_shape():
-    names = []
-    for t in P.pipeline.tasks:
-        inner = t.task if isinstance(t, LimitConcurrent) else t
-        label = getattr(inner, "name", type(inner).__name__)
-        names.append("LimitConcurrent(%s)" % label
-                    if isinstance(t, LimitConcurrent) else label)
-    assert names == [
-        "CheckIP", "tracker-stub", "ResolveItem", "PrepareDirectories",
-        "ArchiveItem", "SetBadUrls", "CheckIntegrity", "tracker-stub", "MoveFiles",
-        "LimitConcurrent(tracker-stub)", "tracker-stub",
-    ], names
-    get_item_call = _TrackerTask.calls[0]
-    assert get_item_call[1][0] == (
-        "https://legacy-api.arpa.li/gaiaonline/multi=%d/" % P.MULTI_ITEM_SIZE
-    ), get_item_call
-    print("test_pipeline: canonical stage order, /multi=%d/ tracker url"
-          % P.MULTI_ITEM_SIZE)
-
-
-
-
-def test_at_compliance_extras():
-    ai = P.ArchiveItem()
-    assert isinstance(ai, P.ExternalProcess)
-    assert "--worker" in ai.args
-    upload_tasks = [
-        (t.task if isinstance(t, LimitConcurrent) else t)
-        for t in P.pipeline.tasks
-        if isinstance((t.task if isinstance(t, LimitConcurrent) else t), _TrackerTask)
-        and "files" in (t.task if isinstance(t, LimitConcurrent) else t).kwargs
-    ]
-    assert len(upload_tasks) == 1 and len(upload_tasks[0].kwargs["files"]) == 1
-    tmp = tempfile.mkdtemp()
-    try:
-        warc_path = os.path.join(tmp, "ok.warc.gz")
-        w = warcutil.WarcWriter(warc_path, compress="gzip")
-        w.write_record("response", "https://example.com/", b"ok", "text/plain",
-                       http_head=b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
-        w.close()
-        it = _Item(item_name="x", warc_path=warc_path, item_dir=tmp, warc_file_base="ok", warc_ext="gz")
-        P.CheckIntegrity().process(it)
-    finally:
-        shutil.rmtree(tmp)
-    print("test_pipeline: ExternalProcess, 1-file UploadWithTracker, and CheckIntegrity verified")
-
-
-def main():
-    test_resolve()
-    test_prepare_dirs()
-    test_archive_item_mixed_types()
-    test_archive_item_records_login_gate()
-    test_archive_item_partial_still_counts_as_archived()
-    test_archive_item_not_found_is_bad()
-    test_setbadurls()
-    test_movefiles()
-    test_pipeline_shape()
-    test_at_compliance_extras()
-    print("test_pipeline: all passed")
-
-
-if __name__ == "__main__":
-    main()
+LUA_TEST_BODY = 'dofile("gaia.lua")\nlocal tmp_f = os.getenv("item_dir") .. "/page.html"\nlocal fh = assert(io.open(tmp_f, "w"))\nfh:write(\'<html><body><a name="101"></a><img src="https://img.example/a.png">[img]https://img.example/b.jpg[/img]</body></html>\')\nfh:close()\nlocal urls = wget.callbacks.get_urls(tmp_f, "https://www.gaiaonline.com/forum/t.98037487/", false, nil)\nlocal got = {}\nfor _, u in ipairs(urls) do got[u.url] = true end\nassert(got["https://img.example/a.png"], "expected img src")\nassert(got["https://img.example/b.jpg"], "expected bbcode img")\nassert(got["https://www.gaiaonline.com/forum/t.98037487_15/"], "expected thread next page")\n\nlocal ok = wget.callbacks.write_to_warc({url="https://www.gaiaonline.com/tank/42/"}, {statcode=200, local_file=tmp_f})\nassert(ok == false, "expected aquarium without body#tank marker to be skipped")\nassert(wget.callbacks.write_to_warc({url="https://www.gaiaonline.com/forum/t.98037487/"}, {statcode=401, local_file=tmp_f}) == true, "login gate 401 should write")\nprint("LUA_TESTS_OK")'
