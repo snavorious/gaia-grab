@@ -122,44 +122,51 @@ local function is_not_found(html)
 end
 
 find_item = function(url)
-  if item_map[url] then
-    local raw = item_map[url]
-    local itype, val = string.match(raw, "^(thread|forum|profile|aquarium|journal|guild|guild_forum|guild_topic):(.+)$")
-    if itype and val then
+  local raw = item_map[url]
+  if not raw and string.sub(url, 1, 12) == "item-name://" then
+    raw = string.sub(url, 13)
+  end
+  if raw then
+    local itype, val = string.match(raw, "^([^:]+):(.+)$")
+    if (itype == "thread" or itype == "forum" or itype == "profile" or itype == "aquarium"
+        or itype == "journal" or itype == "guild" or itype == "guild_forum" or itype == "guild_topic") and val then
       return {["type"] = itype, ["value"] = val, ["raw"] = raw}
     end
   end
-  local tid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-t%.(%d+)")
-  if tid then
-    return {["type"] = "thread", ["value"] = tid, ["raw"] = "thread:" .. tid}
-  end
-  local fid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-f%.(%d+)")
-  if fid then
-    return {["type"] = "forum", ["value"] = fid, ["raw"] = "forum:" .. fid}
-  end
-  local pid = string.match(url, "^https?://www%.gaiaonline%.com/profiles/.-(%d+)/?")
-  if pid then
-    return {["type"] = "profile", ["value"] = pid, ["raw"] = "profile:" .. pid}
-  end
-  local aid = string.match(url, "^https?://www%.gaiaonline%.com/tank/(%d+)/?")
-  if aid then
-    return {["type"] = "aquarium", ["value"] = aid, ["raw"] = "aquarium:" .. aid}
-  end
-  local jid = string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=archive&u=(%d+)")
-  if jid then
-    return {["type"] = "journal", ["value"] = jid, ["raw"] = "journal:" .. jid}
-  end
-  local gid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/id%.(%d+)/?")
-  if gid then
-    return {["type"] = "guild", ["value"] = gid, ["raw"] = "guild:" .. gid}
-  end
-  local gfid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewforum%.php%?f=(%d+)")
-  if gfid then
-    return {["type"] = "guild_forum", ["value"] = gfid, ["raw"] = "guild_forum:" .. gfid}
-  end
-  local gtid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewtopic%.php%?t=(%d+)")
-  if gtid then
-    return {["type"] = "guild_topic", ["value"] = gtid, ["raw"] = "guild_topic:" .. gtid}
+  if not item_name then
+    local tid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-t%.(%d+)")
+    if tid then
+      return {["type"] = "thread", ["value"] = tid, ["raw"] = "thread:" .. tid}
+    end
+    local fid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-f%.(%d+)")
+    if fid then
+      return {["type"] = "forum", ["value"] = fid, ["raw"] = "forum:" .. fid}
+    end
+    local pid = string.match(url, "^https?://www%.gaiaonline%.com/profiles/[^/]+/(%d+)/?")
+             or string.match(url, "^https?://www%.gaiaonline%.com/profiles/(%d+)/?")
+    if pid then
+      return {["type"] = "profile", ["value"] = pid, ["raw"] = "profile:" .. pid}
+    end
+    local aid = string.match(url, "^https?://www%.gaiaonline%.com/tank/(%d+)/?")
+    if aid then
+      return {["type"] = "aquarium", ["value"] = aid, ["raw"] = "aquarium:" .. aid}
+    end
+    local jid = string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=archive&u=(%d+)")
+    if jid then
+      return {["type"] = "journal", ["value"] = jid, ["raw"] = "journal:" .. jid}
+    end
+    local gid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/id%.(%d+)/?")
+    if gid then
+      return {["type"] = "guild", ["value"] = gid, ["raw"] = "guild:" .. gid}
+    end
+    local gfid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewforum%.php%?f=(%d+)")
+    if gfid then
+      return {["type"] = "guild_forum", ["value"] = gfid, ["raw"] = "guild_forum:" .. gfid}
+    end
+    local gtid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewtopic%.php%?t=(%d+)")
+    if gtid then
+      return {["type"] = "guild_topic", ["value"] = gtid, ["raw"] = "guild_topic:" .. gtid}
+    end
   end
   return nil
 end
@@ -233,6 +240,39 @@ local function wayback_closest_image(url_str)
   return nil
 end
 
+local function extract_content_outlinks(html, url)
+  -- Only scan user-authored message/about/journal blocks (avoid ad-tech/W3C/GTM boilerplate).
+  local found_block = false
+  for msg in string.gmatch(html, '<div class="messagecontent clearfix">(.-)</div>%s*</div>%s*</div>') do
+    found_block = true
+    msg = string.gsub(msg, '%[[iI][mM][gG]%].-%[/[iI][mM][gG]%]', " ")
+    msg = string.gsub(msg, "<[^>]+>", " ")
+    extract_outlinks(msg)
+  end
+  local about = string.match(html, 'id="id_about">.-</h2>(.-)<div class="panel')
+  if about then
+    found_block = true
+    about = string.gsub(about, "<[^>]+>", " ")
+    extract_outlinks(about)
+  end
+  if string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=view&") then
+    local entry = string.match(html, '<div class="entry_content[^"]*">(.-)</div>')
+               or string.match(html, '<div id="journal_content"[^>]*>(.-)</div>')
+    if entry then
+      found_block = true
+      entry = string.gsub(entry, "<[^>]+>", " ")
+      extract_outlinks(entry)
+    end
+  end
+  if not found_block and string.match(url, "/guilds/viewtopic%.php") then
+    for msg in string.gmatch(html, '<div class="postbody"[^>]*>(.-)</div>') do
+      msg = string.gsub(msg, '%[[iI][mM][gG]%].-%[/[iI][mM][gG]%]', " ")
+      msg = string.gsub(msg, "<[^>]+>", " ")
+      extract_outlinks(msg)
+    end
+  end
+end
+
 wget.callbacks.get_urls = function(file, url, is_css, iri)
   local urls = {}
   downloaded[url] = true
@@ -277,7 +317,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     return urls
   end
 
-  extract_outlinks(html)
+  extract_content_outlinks(html, url)
 
   -- 1. Forum thread (/forum/.../t.<tid> or /forum/t.<tid>_<offset>/)
   local tid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-t%.(%d+)")
@@ -376,8 +416,10 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   -- 5. Journal (/journal/?mode=archive&u=<id> -> /journal/?mode=view&post_id=<pid>&u=<id>)
   local juid = string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=archive&u=(%d+)")
   if juid then
-    for post_id in string.gmatch(html, "[?&]post_id=(%d+)") do
-      queue_url(string.format("https://www.gaiaonline.com/journal/?mode=view&post_id=%s&u=%s", post_id, juid))
+    if string.find(html, "Archive Listing", 1, true) then
+      for post_id in string.gmatch(html, "[?&]post_id=(%d+)") do
+        queue_url(string.format("https://www.gaiaonline.com/journal/?mode=view&post_id=%s&u=%s", post_id, juid))
+      end
     end
     return urls
   end
@@ -511,6 +553,10 @@ wget.callbacks.write_to_warc = function(url, http_stat)
     return false
   end
   if string.match(url_str, "^https?://www%.gaiaonline%.com/tank/") and not string.find(html, '<body id="tank">', 1, true) then
+    retry_url = false
+    return false
+  end
+  if string.match(url_str, "^https?://www%.gaiaonline%.com/journal/%?mode=archive&") and not string.find(html, "Archive Listing", 1, true) then
     retry_url = false
     return false
   end

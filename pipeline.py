@@ -81,6 +81,9 @@ WGET_AT = os.environ.get("WGET_AT_OVERRIDE") or find_executable(
         "./wget-at",
         "/home/warrior/data/wget-at-nss",
         "/home/warrior/data/wget-at",
+        "/usr/local/bin/wget-lua",
+        "/usr/local/bin/wget-at",
+        "/usr/bin/wget-at",
     ],
 )
 
@@ -280,10 +283,17 @@ def _iter_warc_stream(item):
     if item.get("warc_ext") == "zst":
         if zstandard is None:
             raise Exception("zstandard is required to verify .warc.zst")
-        zdict = ZstdDict.get_dict()
+        dict_bytes = None
+        if item.get("zstd_dict_path") and os.path.exists(item["zstd_dict_path"]):
+            with open(item["zstd_dict_path"], "rb") as dfh:
+                dict_bytes = dfh.read()
+        else:
+            zdict = ZstdDict.get_dict()
+            if zdict and zdict.get("dict"):
+                dict_bytes = zdict["dict"]
         dctx = (
-            zstandard.ZstdDecompressor(dict_data=zstandard.ZstdCompressionDict(zdict["dict"]))
-            if (zdict and zdict.get("dict"))
+            zstandard.ZstdDecompressor(dict_data=zstandard.ZstdCompressionDict(dict_bytes))
+            if dict_bytes
             else zstandard.ZstdDecompressor()
         )
         raw_f = open(path, "rb")
