@@ -28,6 +28,10 @@ local last_page_sig = {}
 local wb_tried = {}
 local ext_retries = {}
 local discovered_outlinks = {}
+local url_item = {}
+local aborted_items = {}
+local url_tries = {}
+local url_status = {}
 
 local function is_gaia_page(u)
   local host = string.match(u or "", "^https?://([^/:]+)")
@@ -61,14 +65,19 @@ local function extract_outlinks(text)
 end
 
 abort_item = function(item)
-  abortgrab = true
   if not item then
     item = item_name
   end
-  if item and not bad_items[item] then
-    io.stdout:write("Aborting item " .. tostring(item) .. ".\n")
-    io.stdout:flush()
-    bad_items[item] = true
+  if item then
+    aborted_items[item] = true
+    if item == item_name then
+      abortgrab = true
+    end
+    if not bad_items[item] then
+      io.stdout:write("Aborting item " .. tostring(item) .. ".\n")
+      io.stdout:flush()
+      bad_items[item] = true
+    end
   end
 end
 
@@ -172,15 +181,24 @@ find_item = function(url)
 end
 
 set_item = function(url)
+  if url_item[url] then
+    local owner = url_item[url]
+    if owner ~= item_name then
+      item_name = owner
+      abortgrab = (aborted_items[owner] == true)
+    end
+    return
+  end
   local found = find_item(url)
   if found then
     item_type = found["type"]
     item_value = found["value"]
+    url_item[url] = found["raw"]
     if found["raw"] ~= item_name then
-      abortgrab = false
       retry_url = false
       tries = 0
       item_name = found["raw"]
+      abortgrab = (aborted_items[item_name] == true)
       print("Archiving item " .. item_name)
     end
   end
@@ -220,6 +238,7 @@ local function make_sig(list)
 end
 
 local function wayback_closest_image(url_str)
+  http.TIMEOUT = 15
   local api_url = "https://archive.org/wayback/available?url=" .. urlparse.escape(url_str)
   local ok_req, body, code = pcall(https.request, api_url)
   if not ok_req or code ~= 200 or not body or body == "" then
@@ -276,7 +295,8 @@ end
 wget.callbacks.get_urls = function(file, url, is_css, iri)
   local urls = {}
   downloaded[url] = true
-  if abortgrab then
+  local owner = url_item[url] or item_name
+  if owner and aborted_items[owner] then
     return urls
   end
 
@@ -285,18 +305,20 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     if not u or u == "" then
       return
     end
-    u = string.gsub(u, " ", "%%20")
+    u = string.gsub(string.gsub(u, "&amp;", "&"), " ", "%%20")
     if seen[u] or processed(u) then
       return
     end
     seen[u] = true
     addedtolist[u] = true
+    url_item[u] = owner
     table.insert(urls, {url = u})
   end
 
   -- Fallback to Wayback Machine when an external third-party image fails
   if not is_gaia_page(url) then
-    if last_status_code ~= 200
+    local code = url_status[url] or last_status_code
+    if code ~= 200
        and not string.match(url, "^https?://web%.archive%.org/")
        and not wb_tried[url] then
       wb_tried[url] = true
@@ -503,9 +525,14 @@ wget.callbacks.write_to_warc = function(url, http_stat)
   local status_code = http_stat["statcode"]
   local url_str = url["url"]
   last_status_code = status_code
+  url_status[url_str] = status_code
   set_item(url_str)
-  if not item_name then
+  local owner = url_item[url_str] or item_name
+  if not owner then
     abort_item()
+    return false
+  end
+  if aborted_items[owner] then
     return false
   end
 
@@ -569,6 +596,7 @@ wget.callbacks.httploop_result = function(url, err, http_stat)
   local status_code = http_stat["statcode"]
   local url_str = url["url"]
   last_status_code = status_code
+  url_status[url_str] = status_code
   if killgrab then
     return wget.actions.ABORT
   end
@@ -577,8 +605,9 @@ wget.callbacks.httploop_result = function(url, err, http_stat)
     return wget.actions.EXIT
   end
   set_item(url_str)
-  if abortgrab then
-    abort_item()
+  local owner = url_item[url_str] or item_name
+  if owner and aborted_items[owner] then
+    abort_item(owner)
     return wget.actions.EXIT
   end
 
@@ -602,20 +631,24 @@ wget.callbacks.httploop_result = function(url, err, http_stat)
 
   if retry_url or status_code == 0 or status_code == 429 or status_code >= 500 then
     retry_url = false
-    tries = tries + 1
-    if tries > 5 then
+    local t = (url_tries[url_str] or 0) + 1
+    url_tries[url_str] = t
+    tries = t
+    if t > 5 then
+      url_tries[url_str] = 0
       tries = 0
-      abort_item()
+      abort_item(owner)
       return wget.actions.EXIT
     end
     local sleep_time = math.max(2, math.random(
-      math.floor(math.pow(2, tries - 0.5)),
-      math.floor(math.pow(2, tries))
+      math.floor(math.pow(2, t - 0.5)),
+      math.floor(math.pow(2, t))
     ))
     os.execute("sleep " .. sleep_time)
     return wget.actions.CONTINUE
   end
   downloaded[url_str] = true
+  url_tries[url_str] = 0
   tries = 0
   return wget.actions.NOTHING
 end

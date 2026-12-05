@@ -151,6 +151,25 @@ class TestPipeline(unittest.TestCase):
                     reader.close()
                 raw_f.close()
 
+
+    def test_wget_args_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_pipeline(tmp)
+            ns["ZstdDict"].created = 9e18
+            ns["ZstdDict"].data = None
+            item = {"item_dir": tmp, "warc_file_base": "test-0000", "item_name": ""}
+            args = ns["WgetArgs"]().realize(item)
+            self.assertNotIn("--impersonate", args)
+            joined = " ".join(args)
+            if ns["TRACKER_ID"] == "tieba":
+                self.assertIn("Content-Type: multipart/form-data; boundary=-*endfield-", joined)
+                self.assertIn("x_bd_data_type: protobuf", joined)
+            elif ns["TRACKER_ID"] == "tapatalk":
+                self.assertIn("Content-Type: text/xml", joined)
+            elif ns["TRACKER_ID"] == "bowlroll":
+                self.assertIn("X-Requested-With: XMLHttpRequest", joined)
+                self.assertIn("Origin: https://bowlroll.net", joined)
+
     def test_lua_script(self):
         lua_bin = _find_lua()
         if not lua_bin:
