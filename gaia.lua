@@ -21,8 +21,44 @@ local abortgrab = false
 local killgrab = false
 local bad_items = {}
 local retry_url = false
+local tries = 0
+local last_status_code = 200
 
 local last_page_sig = {}
+local wb_tried = {}
+local ext_retries = {}
+local discovered_outlinks = {}
+
+local function is_gaia_page(u)
+  local host = string.match(u or "", "^https?://([^/:]+)")
+  if not host then
+    return false
+  end
+  host = string.lower(host)
+  return host == "www.gaiaonline.com" or host == "gaiaonline.com"
+end
+
+local function is_internal_host(host)
+  if not host or host == "" then
+    return true
+  end
+  host = string.lower(host)
+  return host == "gaiaonline.com" or string.match(host, "%.gaiaonline%.com$") ~= nil
+      or host == "archive.org" or string.match(host, "%.archive%.org$") ~= nil
+end
+
+local function extract_outlinks(text)
+  if not text or text == "" then
+    return
+  end
+  for u in string.gmatch(text, [=[https?://[^%s<>'")%]]+]=]) do
+    u = string.gsub(u, [=[[%)%.,;:!%?'" ]+$]=], "")
+    local host = string.match(u, "^https?://([^/:]+)")
+    if host and not is_internal_host(host) then
+      discovered_outlinks[u] = true
+    end
+  end
+end
 
 abort_item = function(item)
   abortgrab = true
@@ -136,6 +172,7 @@ set_item = function(url)
     if found["raw"] ~= item_name then
       abortgrab = false
       retry_url = false
+      tries = 0
       item_name = found["raw"]
       print("Archiving item " .. item_name)
     end
@@ -160,6 +197,11 @@ local function collect_images(html, queue_url)
       queue_url(img)
     end
   end
+  for img in string.gmatch(html, "<[iI][mM][gG][^>]+[sS][rR][cC]='([^']+)'") do
+    if string.match(img, "^https?://") then
+      queue_url(img)
+    end
+  end
   for img in string.gmatch(html, '%[[iI][mM][gG]%]%s*(https?://.-)%s*%[/[iI][mM][gG]%]') do
     queue_url(img)
   end
@@ -170,10 +212,59 @@ local function make_sig(list)
   return table.concat(list, ",")
 end
 
+local function wayback_closest_image(url_str)
+  local api_url = "https://archive.org/wayback/available?url=" .. urlparse.escape(url_str)
+  local ok_req, body, code = pcall(https.request, api_url)
+  if not ok_req or code ~= 200 or not body or body == "" then
+    return nil
+  end
+  local ok_json, meta = pcall(cjson.decode, body)
+  if not ok_json or type(meta) ~= "table" then
+    return nil
+  end
+  local snaps = meta["archived_snapshots"]
+  if type(snaps) ~= "table" then
+    return nil
+  end
+  local closest = snaps["closest"]
+  if type(closest) == "table" and closest["available"] and closest["timestamp"] then
+    return "https://web.archive.org/web/" .. tostring(closest["timestamp"]) .. "im_/" .. url_str
+  end
+  return nil
+end
+
 wget.callbacks.get_urls = function(file, url, is_css, iri)
   local urls = {}
   downloaded[url] = true
   if abortgrab then
+    return urls
+  end
+
+  local seen = {}
+  local function queue_url(u)
+    if not u or u == "" then
+      return
+    end
+    u = string.gsub(u, " ", "%%20")
+    if seen[u] or processed(u) then
+      return
+    end
+    seen[u] = true
+    addedtolist[u] = true
+    table.insert(urls, {url = u})
+  end
+
+  -- Fallback to Wayback Machine when an external third-party image fails
+  if not is_gaia_page(url) then
+    if last_status_code ~= 200
+       and not string.match(url, "^https?://web%.archive%.org/")
+       and not wb_tried[url] then
+      wb_tried[url] = true
+      local wb = wayback_closest_image(url)
+      if wb then
+        queue_url(wb)
+      end
+    end
     return urls
   end
 
@@ -186,22 +277,14 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     return urls
   end
 
-  local seen = {}
-  local function queue_url(u)
-    if not u or u == "" or seen[u] or processed(u) then
-      return
-    end
-    seen[u] = true
-    addedtolist[u] = true
-    table.insert(urls, {url = u})
-  end
+  extract_outlinks(html)
 
   -- 1. Forum thread (/forum/.../t.<tid> or /forum/t.<tid>_<offset>/)
   local tid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-t%.(%d+)")
   if tid then
     local posts = {}
     local pseen = {}
-    for pid in string.gmatch(html, "t%." .. tid .. "%?[^\"']*#(%d+)") do
+    for pid in string.gmatch(html, "Post:%s*" .. tid .. "_(%d+)%s*created on") do
       if not pseen[pid] then pseen[pid] = true; table.insert(posts, pid) end
     end
     for pid in string.gmatch(html, '<a name="(%d+)"></a>') do
@@ -377,9 +460,24 @@ end
 wget.callbacks.write_to_warc = function(url, http_stat)
   local status_code = http_stat["statcode"]
   local url_str = url["url"]
+  last_status_code = status_code
   set_item(url_str)
   if not item_name then
     abort_item()
+    return false
+  end
+
+  if not is_gaia_page(url_str) then
+    if status_code == 200 then
+      retry_url = false
+      return true
+    end
+    if status_code == 403 or status_code == 404 or status_code == 410 then
+      -- Preserve real 403/404 response for broken external image before Wayback fallback
+      retry_url = false
+      return true
+    end
+    retry_url = (status_code == 429 or status_code >= 500 or status_code == 0)
     return false
   end
 
@@ -399,24 +497,22 @@ wget.callbacks.write_to_warc = function(url, http_stat)
     return false
   end
 
-  if string.match(url_str, "^https?://www%.gaiaonline%.com/") then
-    local html = read_file(http_stat["local_file"]) or ""
-    if detect_login_gate(html, url_str, status_code) then
-      retry_url = false
-      return true
-    end
-    if is_not_found(html) then
-      retry_url = false
-      return false
-    end
-    if string.match(url_str, "/profiles/") and string.match(string.lower(html), "<title>%s*general error%s*|") then
-      retry_url = false
-      return false
-    end
-    if string.match(url_str, "^https?://www%.gaiaonline%.com/tank/") and not string.find(html, '<body id="tank">', 1, true) then
-      retry_url = false
-      return false
-    end
+  local html = read_file(http_stat["local_file"]) or ""
+  if detect_login_gate(html, url_str, status_code) then
+    retry_url = false
+    return true
+  end
+  if is_not_found(html) then
+    retry_url = false
+    return false
+  end
+  if string.match(url_str, "/profiles/") and string.match(string.lower(html), "<title>%s*general error%s*|") then
+    retry_url = false
+    return false
+  end
+  if string.match(url_str, "^https?://www%.gaiaonline%.com/tank/") and not string.find(html, '<body id="tank">', 1, true) then
+    retry_url = false
+    return false
   end
 
   retry_url = false
@@ -426,20 +522,55 @@ end
 wget.callbacks.httploop_result = function(url, err, http_stat)
   local status_code = http_stat["statcode"]
   local url_str = url["url"]
+  last_status_code = status_code
   if killgrab then
     return wget.actions.ABORT
   end
+  if string.sub(url_str, 1, 12) == "item-name://" then
+    set_item(url_str)
+    return wget.actions.EXIT
+  end
   set_item(url_str)
   if abortgrab then
-    return wget.actions.ABORT
+    abort_item()
+    return wget.actions.EXIT
   end
+
+  -- Broken third-party image hosts never abort the Gaia item
+  if not is_gaia_page(url_str) then
+    if retry_url or status_code == 429 or status_code >= 500 then
+      retry_url = false
+      ext_retries[url_str] = (ext_retries[url_str] or 0) + 1
+      if ext_retries[url_str] <= 1 then
+        os.execute("sleep 2")
+        return wget.actions.CONTINUE
+      end
+      return wget.actions.EXIT
+    end
+    if status_code == 0 or status_code >= 400 then
+      return wget.actions.EXIT
+    end
+    downloaded[url_str] = true
+    return wget.actions.NOTHING
+  end
+
   if retry_url or status_code == 0 or status_code == 429 or status_code >= 500 then
     retry_url = false
-    os.execute("sleep 3")
-    abort_item()
-    return wget.actions.ABORT
+    tries = tries + 1
+    if tries > 5 then
+      tries = 0
+      abort_item()
+      return wget.actions.EXIT
+    end
+    local sleep_time = math.max(2, math.random(
+      math.floor(math.pow(2, tries - 0.5)),
+      math.floor(math.pow(2, tries))
+    ))
+    os.execute("sleep " .. sleep_time)
+    return wget.actions.CONTINUE
   end
   downloaded[url_str] = true
+  tries = 0
   return wget.actions.NOTHING
 end
 
@@ -451,6 +582,24 @@ wget.callbacks.finish = function(start_time, end_time, wall_time, numurls, total
       f:write(k .. "\n")
     end
     f:close()
+  end
+
+  local urls_key = os.getenv("GAIA_URLS_BACKFEED_KEY")
+  if urls_key and urls_key ~= "" then
+    local payload = nil
+    local count = 0
+    for item, _ in pairs(discovered_outlinks) do
+      payload = payload and (payload .. "\0" .. item) or item
+      count = count + 1
+      if count == 1000 then
+        https.request("https://legacy-api.arpa.li/backfeed/legacy/" .. urls_key, payload .. "\0")
+        payload = nil
+        count = 0
+      end
+    end
+    if payload then
+      https.request("https://legacy-api.arpa.li/backfeed/legacy/" .. urls_key, payload .. "\0")
+    end
   end
 end
 
