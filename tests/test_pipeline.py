@@ -211,7 +211,7 @@ local got = {}
 for _, u in ipairs(urls) do got[u.url] = true end
 assert(got["https://img.example/a.png"], "expected img src")
 assert(got["https://img.example/b%20c.jpg"], "expected space-escaped bbcode img")
-assert(got["https://www.gaiaonline.com/forum/t.98037487_15/"], "expected thread next page")
+assert(got["https://www.gaiaonline.com/forum/t.98037487_16/"], "expected thread next page (1-based offsets, step 15)")
 
 -- Broken external image must NOT abort item and must trigger Wayback fallback
 https.mock_responses["https://archive.org/wayback/available?url=https%3A%2F%2Fimg.example%2Fa.png"] = {
@@ -225,5 +225,46 @@ assert(#wb == 1 and wb[1].url == "https://web.archive.org/web/20200101000000im_/
 local ok = wget.callbacks.write_to_warc({url="https://www.gaiaonline.com/tank/42/"}, {statcode=200, local_file=tmp_f})
 assert(ok == false, "expected aquarium without body#tank marker to be skipped")
 assert(wget.callbacks.write_to_warc({url="https://www.gaiaonline.com/forum/t.98037487/"}, {statcode=401, local_file=tmp_f}) == true, "login gate 401 should write")
-assert(find_item("item-name://profile:12345").value == "12345"); assert(find_item("https://www.gaiaonline.com/profiles/user99/12345/") == nil); assert(wget.callbacks.httploop_result({url="item-name://thread:99"}, nil, {statcode=0}) == wget.actions.EXIT)
+assert(find_item("item-name://profile:12345").value == "12345"); assert(find_item("https://www.gaiaonline.com/profiles/user99/12345/").raw == "profile:12345"); assert(find_item("https://www.gaiaonline.com/profiles/someone-else/67890/").raw == "profile:67890"); assert(find_item("https://www.gaiaonline.com/forum/some-forum/some-thread/t.98037487/").raw == "thread:98037487"); assert(wget.callbacks.httploop_result({url="item-name://thread:99"}, nil, {statcode=0}) == wget.actions.EXIT)
+
+-- Aquarium: pages with comment_item_text bodies paginate and collect images
+local tank_f = os.getenv("item_dir") .. "/tank.html"
+local fht = assert(io.open(tank_f, "w"))
+fht:write('<html><body id="tank"><div class="comment_item_text">look https://offsite.example.org/pic.png</div><img src="https://img.example/tank.png"></body></html>')
+fht:close()
+assert(wget.callbacks.write_to_warc({url="https://www.gaiaonline.com/tank/42/"}, {statcode=200, local_file=tank_f}) == true)
+local turls = wget.callbacks.get_urls(tank_f, "https://www.gaiaonline.com/tank/42/", false, nil)
+local tgot = {}
+for _, u in ipairs(turls) do tgot[u.url] = true end
+assert(tgot["https://img.example/tank.png"], "expected tank img queued")
+assert(tgot["https://www.gaiaonline.com/tank/42/2"], "expected tank next page")
+
+-- Guild soft-404: kept as evidence (record written), never crawled, never retried
+local g_f = os.getenv("item_dir") .. "/guild.html"
+local fhg = assert(io.open(g_f, "w"))
+fhg:write('<html><head><title>Oops!</title></head><body>Sorry!</body></html>')
+fhg:close()
+assert(wget.callbacks.write_to_warc({url="https://www.gaiaonline.com/guilds/id.777/"}, {statcode=200, local_file=g_f}) == true, "guild soft-404 should be kept as evidence")
+local gurls = wget.callbacks.get_urls(g_f, "https://www.gaiaonline.com/guilds/id.777/", false, nil)
+assert(#gurls == 0, "guild not-found page must not be crawled")
+assert(wget.callbacks.httploop_result({url="https://www.gaiaonline.com/guilds/id.777/"}, nil, {statcode=200}) == wget.actions.NOTHING)
+
+-- Guild forum CRITICAL ERROR (PHP TypeError, HTTP 500): kept, not retried, not crawled
+local g5_f = os.getenv("item_dir") .. "/guild500.html"
+local fhg5 = assert(io.open(g5_f, "w"))
+fhg5:write('<html><head><title>CRITICAL ERROR</title></head><body>TypeError: Unsupported operand types</body></html>')
+fhg5:close()
+assert(wget.callbacks.write_to_warc({url="https://www.gaiaonline.com/guilds/viewforum.php?f=888&start=0"}, {statcode=500, local_file=g5_f}) == true, "guild CRITICAL ERROR kept without retry")
+assert(wget.callbacks.httploop_result({url="https://www.gaiaonline.com/guilds/viewforum.php?f=888&start=0"}, nil, {statcode=500}) == wget.actions.NOTHING, "guild CRITICAL ERROR must not be retried")
+local g5urls = wget.callbacks.get_urls(g5_f, "https://www.gaiaonline.com/guilds/viewforum.php?f=888&start=0", false, nil)
+assert(#g5urls == 0, "guild CRITICAL ERROR page must not be crawled")
+
+-- Ordering independence: httploop_result called BEFORE write_to_warc also
+-- refuses to retry a guild not-found page (it sniffs local_file directly).
+local g6_f = os.getenv("item_dir") .. "/guild500b.html"
+local fhg6 = assert(io.open(g6_f, "w"))
+fhg6:write('<html><head><title>Database Error</title></head><body>Unknown column</body></html>')
+fhg6:close()
+assert(wget.callbacks.httploop_result({url="https://www.gaiaonline.com/guilds/viewtopic.php?t=123"}, nil, {statcode=500, local_file=g6_f}) == wget.actions.NOTHING, "guild soft-404 must be accepted even when write_to_warc has not run yet")
+assert(wget.callbacks.write_to_warc({url="https://www.gaiaonline.com/guilds/viewtopic.php?t=123"}, {statcode=500, local_file=g6_f}) == true, "guild Database Error kept without retry")
 print("LUA_TESTS_OK")'''

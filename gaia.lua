@@ -32,6 +32,7 @@ local url_item = {}
 local aborted_items = {}
 local url_tries = {}
 local url_status = {}
+local not_found_urls = {}
 
 local function is_gaia_page(u)
   local host = string.match(u or "", "^https?://([^/:]+)")
@@ -130,6 +131,32 @@ local function is_not_found(html)
       or string.find(low, "page not found", 1, true) ~= nil
 end
 
+-- Gaia's legacy phpBB-derived guild subsystem serves its own, much less
+-- sanitized not-found pages than the modern /forum/ system (gaiacore.py
+-- confirmed): `Oops!` (bad guild id), `Database Error` (bad topic id),
+-- `CRITICAL ERROR` (bad forum id -- an unhandled PHP TypeError served with
+-- HTTP 500, not a clean 404) and `Session Error`. Existence is therefore
+-- checked by <title>, and such pages are archived-but-not-crawled rather
+-- than retried.
+local GUILD_NOT_FOUND_TITLES = { "Oops!", "Database Error", "CRITICAL ERROR", "Session Error" }
+
+local function is_guild_not_found(html)
+  local title = string.match(html or "", "<[Tt][Ii][Tt][Ll][Ee]>([^<]*)</[Tt][Ii][Tt][Ll][Ee]>")
+  if not title then
+    return false
+  end
+  for _, t in ipairs(GUILD_NOT_FOUND_TITLES) do
+    if string.find(title, t, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_guild_url(url_str)
+  return string.match(url_str or "", "^https?://[%w%-%.]*gaiaonline%.com/guilds/") ~= nil
+end
+
 find_item = function(url)
   local raw = item_map[url]
   if not raw and string.sub(url, 1, 12) == "item-name://" then
@@ -142,40 +169,43 @@ find_item = function(url)
       return {["type"] = itype, ["value"] = val, ["raw"] = raw}
     end
   end
-  if not item_name then
-    local tid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-t%.(%d+)")
-    if tid then
-      return {["type"] = "thread", ["value"] = tid, ["raw"] = "thread:" .. tid}
-    end
-    local fid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-f%.(%d+)")
-    if fid then
-      return {["type"] = "forum", ["value"] = fid, ["raw"] = "forum:" .. fid}
-    end
-    local pid = string.match(url, "^https?://www%.gaiaonline%.com/profiles/[^/]+/(%d+)/?")
-             or string.match(url, "^https?://www%.gaiaonline%.com/profiles/(%d+)/?")
-    if pid then
-      return {["type"] = "profile", ["value"] = pid, ["raw"] = "profile:" .. pid}
-    end
-    local aid = string.match(url, "^https?://www%.gaiaonline%.com/tank/(%d+)/?")
-    if aid then
-      return {["type"] = "aquarium", ["value"] = aid, ["raw"] = "aquarium:" .. aid}
-    end
-    local jid = string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=archive&u=(%d+)")
-    if jid then
-      return {["type"] = "journal", ["value"] = jid, ["raw"] = "journal:" .. jid}
-    end
-    local gid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/id%.(%d+)/?")
-    if gid then
-      return {["type"] = "guild", ["value"] = gid, ["raw"] = "guild:" .. gid}
-    end
-    local gfid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewforum%.php%?f=(%d+)")
-    if gfid then
-      return {["type"] = "guild_forum", ["value"] = gfid, ["raw"] = "guild_forum:" .. gfid}
-    end
-    local gtid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewtopic%.php%?t=(%d+)")
-    if gtid then
-      return {["type"] = "guild_topic", ["value"] = gtid, ["raw"] = "guild_topic:" .. gtid}
-    end
+  -- Redirect attribution: gaiaonline.com 301s "/forum/t.<id>/" and
+  -- "/profiles/x/<id>/" to canonical slugged URLs that are never in item_map.
+  -- This must run for every URL, not just the first item's URLs: in a
+  -- 10-item batch, items 2..N arrive at their redirected URL, and gating
+  -- this on `not item_name` attributes them to item 1.
+  local tid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/forum/.-t%.(%d+)")
+  if tid then
+    return {["type"] = "thread", ["value"] = tid, ["raw"] = "thread:" .. tid}
+  end
+  local fid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/forum/.-f%.(%d+)")
+  if fid then
+    return {["type"] = "forum", ["value"] = fid, ["raw"] = "forum:" .. fid}
+  end
+  local pid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/profiles/[^/]+/(%d+)/?")
+           or string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/profiles/(%d+)/?")
+  if pid then
+    return {["type"] = "profile", ["value"] = pid, ["raw"] = "profile:" .. pid}
+  end
+  local aid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/tank/(%d+)/?")
+  if aid then
+    return {["type"] = "aquarium", ["value"] = aid, ["raw"] = "aquarium:" .. aid}
+  end
+  local jid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/journal/%?mode=archive&u=(%d+)")
+  if jid then
+    return {["type"] = "journal", ["value"] = jid, ["raw"] = "journal:" .. jid}
+  end
+  local gid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/guilds/id%.(%d+)/?")
+  if gid then
+    return {["type"] = "guild", ["value"] = gid, ["raw"] = "guild:" .. gid}
+  end
+  local gfid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/guilds/viewforum%.php%?f=(%d+)")
+  if gfid then
+    return {["type"] = "guild_forum", ["value"] = gfid, ["raw"] = "guild_forum:" .. gfid}
+  end
+  local gtid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/guilds/viewtopic%.php%?t=(%d+)")
+  if gtid then
+    return {["type"] = "guild_topic", ["value"] = gtid, ["raw"] = "guild_topic:" .. gtid}
   end
   return nil
 end
@@ -261,31 +291,33 @@ end
 
 local function extract_content_outlinks(html, url)
   -- Only scan user-authored message/about/journal blocks (avoid ad-tech/W3C/GTM boilerplate).
-  local found_block = false
   for msg in string.gmatch(html, '<div class="messagecontent clearfix">(.-)</div>%s*</div>%s*</div>') do
-    found_block = true
     msg = string.gsub(msg, '%[[iI][mM][gG]%].-%[/[iI][mM][gG]%]', " ")
+    msg = string.gsub(msg, "<[^>]+>", " ")
+    extract_outlinks(msg)
+  end
+  for msg in string.gmatch(html, 'class="comment_item_text[^"]*"[^>]*>(.-)</div>') do
     msg = string.gsub(msg, "<[^>]+>", " ")
     extract_outlinks(msg)
   end
   local about = string.match(html, 'id="id_about">.-</h2>(.-)<div class="panel')
   if about then
-    found_block = true
     about = string.gsub(about, "<[^>]+>", " ")
     extract_outlinks(about)
   end
   if string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=view&") then
-    local entry = string.match(html, '<div class="entry_content[^"]*">(.-)</div>')
-               or string.match(html, '<div id="journal_content"[^>]*>(.-)</div>')
+    -- gaiacore.py: the article body is <div class="post-body postcontent">.*?</div>
+    local entry = string.match(html, '<div class="post%-body postcontent">(.-)</div>')
     if entry then
-      found_block = true
-      entry = string.gsub(entry, "<[^>]+>", " ")
+        entry = string.gsub(entry, "<[^>]+>", " ")
       extract_outlinks(entry)
     end
   end
-  if not found_block and string.match(url, "/guilds/viewtopic%.php") then
-    for msg in string.gmatch(html, '<div class="postbody"[^>]*>(.-)</div>') do
-      msg = string.gsub(msg, '%[[iI][mM][gG]%].-%[/[iI][mM][gG]%]', " ")
+  if string.match(url, "/guilds/viewtopic%.php") then
+    -- gaiacore.py: anchored on the real sibling div that follows a post's
+    -- content (guild topic posts routinely contain their own nested divs).
+    for msg in string.gmatch(html, '<div class="content postcontent">(.-)</div>%s*<div class="bottom%-left">') do
+        msg = string.gsub(msg, '%[[iI][mM][gG]%].-%[/[iI][mM][gG]%]', " ")
       msg = string.gsub(msg, "<[^>]+>", " ")
       extract_outlinks(msg)
     end
@@ -335,6 +367,9 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     return urls
   end
 
+  if is_guild_url(url) and (not_found_urls[url] or is_guild_not_found(html)) then
+    return urls
+  end
   if detect_login_gate(html, url, 200) or is_not_found(html) then
     return urls
   end
@@ -356,7 +391,9 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     if #posts > 0 and sig ~= last_page_sig["thread:" .. tid] then
       last_page_sig["thread:" .. tid] = sig
       collect_images(html, queue_url)
-      local cur_off = tonumber(string.match(url, "t%.%d+_(%d+)/?$")) or 0
+      -- Gaia thread offsets are 1-based and step by 15: _1 (posts 1-15),
+      -- _16 (posts 16-30), ... The base page /forum/t.<id>/ is page 1.
+      local cur_off = tonumber(string.match(url, "t%.%d+_(%d+)/?$")) or 1
       local next_off = cur_off + 15
       if next_off <= 30000 then
         queue_url(string.format("https://www.gaiaonline.com/forum/t.%s_%d/", tid, next_off))
@@ -419,7 +456,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
       queue_url("https://graphics.gaiaonline.com/images/Gaia_Flash/aquarium/FishTank.swf")
     end
     local comments = {}
-    for c in string.gmatch(html, 'class="tank_comment[^"]*"[^>]*>(.-)</div>') do
+    for c in string.gmatch(html, 'class="comment_item_text[^"]*"[^>]*>(.-)</div>') do
       table.insert(comments, c)
     end
     if #comments > 0 then
@@ -550,6 +587,17 @@ wget.callbacks.write_to_warc = function(url, http_stat)
     return false
   end
 
+  -- Guild subsystem soft-404s (see is_guild_not_found): archived as evidence
+  -- (record kept), never retried, never crawled further.
+  if is_guild_url(url_str) and (status_code == 200 or status_code == 500) then
+    local ghtml = read_file(http_stat["local_file"]) or ""
+    if ghtml ~= "" and is_guild_not_found(ghtml) then
+      retry_url = false
+      not_found_urls[url_str] = true
+      return true
+    end
+  end
+
   if status_code == 429 or status_code >= 500 or status_code == 0 then
     retry_url = true
     return false
@@ -609,6 +657,24 @@ wget.callbacks.httploop_result = function(url, err, http_stat)
   if owner and aborted_items[owner] then
     abort_item(owner)
     return wget.actions.EXIT
+  end
+  -- Archived as evidence but known-missing: finish without retry.
+  if not_found_urls[url_str] then
+    downloaded[url_str] = true
+    url_tries[url_str] = 0
+    return wget.actions.NOTHING
+  end
+  -- Belt-and-braces: if httploop_result runs before write_to_warc, the
+  -- not_found_urls marker is not set yet, so sniff the body directly. A URL
+  -- whose <title> matches the not-found set is accepted without retry.
+  if is_guild_url(url_str) and (status_code == 200 or status_code == 500) and http_stat["local_file"] then
+    local ghtml = read_file(http_stat["local_file"]) or ""
+    if ghtml ~= "" and is_guild_not_found(ghtml) then
+      not_found_urls[url_str] = true
+      downloaded[url_str] = true
+      url_tries[url_str] = 0
+      return wget.actions.NOTHING
+    end
   end
 
   -- Broken third-party image hosts never abort the Gaia item
