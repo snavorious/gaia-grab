@@ -305,7 +305,7 @@ local function extract_content_outlinks(html, url)
     about = string.gsub(about, "<[^>]+>", " ")
     extract_outlinks(about)
   end
-  if string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=view&") then
+  if string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/journal/%?mode=view&") then
     -- gaiacore.py: the article body is <div class="post-body postcontent">.*?</div>
     local entry = string.match(html, '<div class="post%-body postcontent">(.-)</div>')
     if entry then
@@ -377,7 +377,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   extract_content_outlinks(html, url)
 
   -- 1. Forum thread (/forum/.../t.<tid> or /forum/t.<tid>_<offset>/)
-  local tid = string.match(url, "^https?://www%.gaiaonline%.com/forum/.-t%.(%d+)")
+  local tid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/forum/.-t%.(%d+)")
   if tid then
     local posts = {}
     local pseen = {}
@@ -403,7 +403,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   end
 
   -- 2. Forum topic listing (/forum/.../f.<fid>/?sequence=<N>)
-  local fbase, fid, fseq = string.match(url, "^(https?://www%.gaiaonline%.com/forum/.-f%.(%d+)/?)%?sequence=(%d+)")
+  local fbase, fid, fseq = string.match(url, "^(https?://[%w%-%.]*gaiaonline%.com/forum/.-f%.(%d+)/?)%?sequence=(%d+)")
   if fbase and fid and fseq then
     if not string.find(html, "No topics available", 1, true) then
       local tpaths = {}
@@ -425,7 +425,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   end
 
   -- 3. Profile (/profiles/.../<id>/)
-  if string.match(url, "^https?://www%.gaiaonline%.com/profiles/") then
+  if string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/profiles/") then
     local lower = string.lower(html)
     if not string.match(lower, "<title>%s*general error%s*|") then
       collect_images(html, queue_url)
@@ -439,10 +439,10 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   end
 
   -- 4. Aquarium (/tank/<uid>/ or /tank/<uid>/<page>)
-  local aid = string.match(url, "^https?://www%.gaiaonline%.com/tank/(%d+)/?$")
+  local aid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/tank/(%d+)/?$")
   local apage = 1
   if not aid then
-    local aid2, p2 = string.match(url, "^https?://www%.gaiaonline%.com/tank/(%d+)/(%d+)$")
+    local aid2, p2 = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/tank/(%d+)/(%d+)$")
     if aid2 and p2 then
       aid = aid2
       apage = tonumber(p2) or 1
@@ -473,7 +473,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   end
 
   -- 5. Journal (/journal/?mode=archive&u=<id> -> /journal/?mode=view&post_id=<pid>&u=<id>)
-  local juid = string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=archive&u=(%d+)")
+  local juid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/journal/%?mode=archive&u=(%d+)")
   if juid then
     if string.find(html, "Archive Listing", 1, true) then
       for post_id in string.gmatch(html, "[?&]post_id=(%d+)") do
@@ -482,13 +482,13 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     end
     return urls
   end
-  if string.match(url, "^https?://www%.gaiaonline%.com/journal/%?mode=view&") then
+  if string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/journal/%?mode=view&") then
     collect_images(html, queue_url)
     return urls
   end
 
   -- 6. Guild (/guilds/id.<gid>/ and /guilds/memberlist/<page>/id.<gid>)
-  local mpage, mgid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/memberlist/(%d+)/id%.(%d+)")
+  local mpage, mgid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/guilds/memberlist/(%d+)/id%.(%d+)")
   if mpage and mgid then
     local members = {}
     local mseen = {}
@@ -505,7 +505,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     end
     return urls
   end
-  local gid = string.match(url, "^https?://www%.gaiaonline%.com/guilds/id%.(%d+)/?")
+  local gid = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/guilds/id%.(%d+)/?")
   if gid then
     local root_fid = string.match(html, 'id="guilds_forum"[^>]*><a href="/guilds/viewforum%.php%?f=(%d+)"')
     if root_fid then
@@ -517,7 +517,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   end
 
   -- 7. Guild forum (/guilds/viewforum.php?f=<fid>&start=<N>)
-  local gfid, gstart = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewforum%.php%?f=(%d+)&start=(%d+)")
+  local gfid, gstart = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/guilds/viewforum%.php%?f=(%d+)&start=(%d+)")
   if gfid and gstart then
     local topics = {}
     local tseen = {}
@@ -536,7 +536,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   end
 
   -- 8. Guild topic (/guilds/viewtopic.php?t=<tid>&page=<N>)
-  local gtid, gtpage = string.match(url, "^https?://www%.gaiaonline%.com/guilds/viewtopic%.php%?t=(%d+)&page=(%d+)")
+  local gtid, gtpage = string.match(url, "^https?://[%w%-%.]*gaiaonline%.com/guilds/viewtopic%.php%?t=(%d+)&page=(%d+)")
   if gtid and gtpage then
     local posts = {}
     local pseen = {}
@@ -627,11 +627,11 @@ wget.callbacks.write_to_warc = function(url, http_stat)
     retry_url = false
     return false
   end
-  if string.match(url_str, "^https?://www%.gaiaonline%.com/tank/") and not string.find(html, '<body id="tank">', 1, true) then
+  if string.match(url_str, "^https?://[%w%-%.]*gaiaonline%.com/tank/") and not string.find(html, '<body id="tank">', 1, true) then
     retry_url = false
     return false
   end
-  if string.match(url_str, "^https?://www%.gaiaonline%.com/journal/%?mode=archive&") and not string.find(html, "Archive Listing", 1, true) then
+  if string.match(url_str, "^https?://[%w%-%.]*gaiaonline%.com/journal/%?mode=archive&") and not string.find(html, "Archive Listing", 1, true) then
     retry_url = false
     return false
   end
